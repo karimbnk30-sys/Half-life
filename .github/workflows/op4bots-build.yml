@@ -1,9 +1,7 @@
-name: Build Op4 Bots mod (Android arm64 + Linux x64)
+name: Build Op4 Bots APK (Xash3D FWGS + bots)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
 
 jobs:
   build:
@@ -17,28 +15,26 @@ jobs:
           shopt -s nullglob
           if [ -f src/patch_sdk.py ]; then echo "MOD_DIR=." >> "$GITHUB_ENV"; exit 0; fi
           mkdir -p _src
-          parts=(*.zip.part*)
-          if (( ${#parts[@]} > 0 )); then
-            ls *.zip.part* | sort | xargs cat > _joined.zip
-            unzip -q -o _joined.zip -d _src
-          else
-            zips=(*.zip)
-            (( ${#zips[@]} > 0 )) || { echo "No mod sources or .zip in repo root"; exit 1; }
-            for z in "${zips[@]}"; do unzip -q -o "$z" -d _src; done
-          fi
+          zips=(Op4Bots_Mod.zip)
+          [ -f Op4Bots_Mod.zip ] || { echo "Upload Op4Bots_Mod.zip to repo root"; exit 1; }
+          unzip -q -o Op4Bots_Mod.zip -d _src
           P=$(find _src -name patch_sdk.py | head -n1)
-          [ -n "$P" ] || { echo "patch_sdk.py not found"; exit 1; }
           echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
 
-      - name: Get hlsdk-portable (opfor branch)
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 1) Game library with bots
+      - name: Get hlsdk-portable (opfor)
         run: git clone --depth 1 --recurse-submodules -b opfor https://github.com/FWGS/hlsdk-portable.git sdk
 
       - name: Patch SDK
         run: |
           python3 - "$MOD_DIR/src/bots_manager.inc" <<'PY'
           import re, sys, shutil, pathlib
-          inc = pathlib.Path(sys.argv[1])
-          dlls = pathlib.Path("sdk/dlls")
+          inc = pathlib.Path(sys.argv[1]); dlls = pathlib.Path("sdk/dlls")
           shutil.copy(inc, dlls / "bots_manager.inc")
           PROTO = "\nvoid BotsInit( void );\nvoid BotsThink( void );\nbool BotsClientCommand( edict_t *pEntity );\n"
           def rd(f): return f.read_text(encoding="utf-8", errors="replace")
@@ -61,30 +57,49 @@ jobs:
           add(cc, r'(void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{)', "\n\tif ( BotsClientCommand( pEntity ) ) return;\n")
           add(sf, r'(void\s+StartFrame\s*\(\s*void\s*\)\s*\{)', "\n\tBotsThink();\n")
           add(gi, r'(void\s+GameDLLInit\s*\(\s*void\s*\)\s*\{)', "\n\tBotsInit();\n")
-          for f in set([cc, sf, gi]):
-              texts[f] = proto(texts[f])
+          for f in set([cc, sf, gi]): texts[f] = proto(texts[f])
           texts[cc] += '\n#include "bots_manager.inc"\n'
-          for f, s in texts.items():
-              f.write_text(s, encoding="utf-8")
-              print("patched", f.name)
+          for f, s in texts.items(): f.write_text(s, encoding="utf-8"); print("patched", f.name)
           PY
 
-      - name: Build Android arm64
+      - name: Build opfor libs (arm64)
         run: |
           cmake -S sdk -B build-android -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21
           cmake --build build-android -j"$(nproc)" 2>&1 | tee build.log || { grep -n "error:" build.log | head -30; exit 1; }
+          mkdir -p libs && find build-android -name "*.so" -exec cp -v {} libs/ \;
+          ls -la libs
 
-      - name: Collect libraries
+      # 2) Engine APK (touch buttons included) with the libs bundled
+      - name: Get Xash3D FWGS
+        run: git clone --depth 1 --recurse-submodules https://github.com/FWGS/xash3d-fwgs.git xash
+
+      - name: Bundle libs into the APK project
         run: |
-          mkdir -p out/android
-          find build-android -name "*.so" -exec cp -v {} out/android/ \;
-          cp "$MOD_DIR/bots.cfg" "$MOD_DIR/README.md" out/ || true
-          ls -laR out
-          test -n "$(ls out/android/*.so 2>/dev/null)"
+          G=$(find xash -name gradlew | head -n1)
+          [ -n "$G" ] || { echo "gradlew not found"; find xash -maxdepth 2 -type d; exit 1; }
+          AD=$(dirname "$G"); echo "AD=$AD" >> "$GITHUB_ENV"
+          J=$(find "$AD" -type d -name jniLibs | head -n1)
+          [ -n "$J" ] || J="$AD/app/src/main/jniLibs"
+          mkdir -p "$J/arm64-v8a"; cp -v libs/*.so "$J/arm64-v8a/"
+          echo "JNI=$J" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: ${{ env.AD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee ../gradle.log || { grep -n -i -E "error|failed|not found" ../gradle.log | head -40; exit 1; }
+          find . -name "*.apk"
+
+      - name: Collect
+        run: |
+          mkdir -p out && find xash -name "*.apk" -exec cp -v {} out/ \;
+          cp libs/*.so out/ || true
+          cp "$MOD_DIR/bots.cfg" out/ || true
+          test -n "$(ls out/*.apk 2>/dev/null)"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Op4Bots-mod
+          name: Op4Bots-APK
           path: out
