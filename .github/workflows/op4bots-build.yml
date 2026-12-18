@@ -1,36 +1,68 @@
-# This is a basic workflow to help you get started with Actions
+name: Build Op4 Bots mod (Android arm64 + Linux x64)
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      # 1) Locate mod sources: unzipped repo, a single .zip, or split parts (*.zip.part000 ...)
+      - name: Assemble mod sources
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -f src/patch_sdk.py ]; then echo "MOD_DIR=." >> "$GITHUB_ENV"; exit 0; fi
+          mkdir -p _src
+          parts=(*.zip.part*)
+          if (( ${#parts[@]} > 0 )); then
+            ls *.zip.part* | sort | xargs cat > _joined.zip
+            unzip -q -o _joined.zip -d _src
+          else
+            zips=(*.zip)
+            (( ${#zips[@]} > 0 )) || { echo "No mod sources or .zip in repo root"; exit 1; }
+            for z in "${zips[@]}"; do unzip -q -o "$z" -d _src; done
+          fi
+          P=$(find _src -name patch_sdk.py | head -n1)
+          [ -n "$P" ] || { echo "patch_sdk.py not found"; exit 1; }
+          echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
+
+      # 2) Download the open-source Opposing Force SDK port
+      - name: Get hlsdk-portable (opfor branch)
+        run: git clone --depth 1 --recurse-submodules -b opfor https://github.com/FWGS/hlsdk-portable.git sdk
+
+      # 3) Add the bots code
+      - name: Patch SDK
+        run: python3 "$MOD_DIR/src/patch_sdk.py" sdk "$MOD_DIR/src/bots_manager.inc"
+
+      # 4) Build for Android arm64
+      - name: Build Android arm64
+        run: |
+          cmake -S sdk -B build-android -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21
+          cmake --build build-android -j"$(nproc)"
+
+      # 5) Build for PC (32-bit not available on runner, so x64) - handy for testing
+      - name: Build Linux x64
+        run: |
+          cmake -S sdk -B build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux -j"$(nproc)" || echo "linux build failed (optional)"
+
+      - name: Collect libraries
+        run: |
+          mkdir -p out/android out/linux
+          find build-android -name "*.so" -exec cp -v {} out/android/ \;
+          find build-linux -name "*.so" -exec cp -v {} out/linux/ \; || true
+          cp "$MOD_DIR/bots.cfg" "$MOD_DIR/README.md" out/ || true
+          ls -laR out
+          test -n "$(ls out/android/*.so 2>/dev/null)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Op4Bots-mod
+          path: out
