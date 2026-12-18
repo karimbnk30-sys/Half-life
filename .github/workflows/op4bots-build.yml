@@ -11,7 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 1) Locate mod sources: unzipped repo, a single .zip, or split parts (*.zip.part000 ...)
       - name: Assemble mod sources
         run: |
           set -euo pipefail
@@ -31,33 +30,56 @@ jobs:
           [ -n "$P" ] || { echo "patch_sdk.py not found"; exit 1; }
           echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
 
-      # 2) Download the open-source Opposing Force SDK port
       - name: Get hlsdk-portable (opfor branch)
         run: git clone --depth 1 --recurse-submodules -b opfor https://github.com/FWGS/hlsdk-portable.git sdk
 
-      # 3) Add the bots code
       - name: Patch SDK
-        run: python3 "$MOD_DIR/src/patch_sdk.py" sdk "$MOD_DIR/src/bots_manager.inc"
+        run: |
+          python3 - "$MOD_DIR/src/bots_manager.inc" <<'PY'
+          import re, sys, shutil, pathlib
+          inc = pathlib.Path(sys.argv[1])
+          dlls = pathlib.Path("sdk/dlls")
+          shutil.copy(inc, dlls / "bots_manager.inc")
+          PROTO = "\nvoid BotsInit( void );\nvoid BotsThink( void );\nbool BotsClientCommand( edict_t *pEntity );\n"
+          def rd(f): return f.read_text(encoding="utf-8", errors="replace")
+          def find(rx):
+              for f in sorted(dlls.glob("*.cpp")):
+                  if re.search(rx, rd(f)): return f
+              sys.exit("not found: " + rx)
+          texts = {}
+          def add(f, rx, inj):
+              s = texts.get(f) or rd(f)
+              s, n = re.subn(rx, lambda m: m.group(1) + inj, s, count=1)
+              if n != 1: sys.exit("hook missing: " + rx)
+              texts[f] = s
+          def proto(s):
+              m = re.search(r'^[ \t]*#include\s+"extdll.h"[^\n]*\n', s, re.M) or re.search(r'^[ \t]*#include[^\n]*\n', s, re.M)
+              return s[:m.end()] + PROTO + s[m.end():]
+          cc = find(r'void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{')
+          sf = find(r'void\s+StartFrame\s*\(\s*void\s*\)\s*\{')
+          gi = find(r'void\s+GameDLLInit\s*\(\s*void\s*\)\s*\{')
+          add(cc, r'(void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{)', "\n\tif ( BotsClientCommand( pEntity ) ) return;\n")
+          add(sf, r'(void\s+StartFrame\s*\(\s*void\s*\)\s*\{)', "\n\tBotsThink();\n")
+          add(gi, r'(void\s+GameDLLInit\s*\(\s*void\s*\)\s*\{)', "\n\tBotsInit();\n")
+          for f in set([cc, sf, gi]):
+              texts[f] = proto(texts[f])
+          texts[cc] += '\n#include "bots_manager.inc"\n'
+          for f, s in texts.items():
+              f.write_text(s, encoding="utf-8")
+              print("patched", f.name)
+          PY
 
-      # 4) Build for Android arm64
       - name: Build Android arm64
         run: |
           cmake -S sdk -B build-android -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21
-          cmake --build build-android -j"$(nproc)"
-
-      # 5) Build for PC (32-bit not available on runner, so x64) - handy for testing
-      - name: Build Linux x64
-        run: |
-          cmake -S sdk -B build-linux -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-linux -j"$(nproc)" || echo "linux build failed (optional)"
+          cmake --build build-android -j"$(nproc)" 2>&1 | tee build.log || { grep -n "error:" build.log | head -30; exit 1; }
 
       - name: Collect libraries
         run: |
-          mkdir -p out/android out/linux
+          mkdir -p out/android
           find build-android -name "*.so" -exec cp -v {} out/android/ \;
-          find build-linux -name "*.so" -exec cp -v {} out/linux/ \; || true
           cp "$MOD_DIR/bots.cfg" "$MOD_DIR/README.md" out/ || true
           ls -laR out
           test -n "$(ls out/android/*.so 2>/dev/null)"
