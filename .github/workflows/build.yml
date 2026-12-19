@@ -145,13 +145,20 @@ jobs:
       - name: Build APK
         working-directory: ${{ env.AD }}
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon 2>&1 | tee ../gradle.log || { grep -n -i -E "error|failed|not found" ../gradle.log | head -40; exit 1; }
-          find . -name "*.apk"
+          ./gradlew assembleDebug --no-daemon --stacktrace > ../gradle.log 2>&1 || {
+            echo "=== GRADLE FAILED ==="
+            grep -n -E "What went wrong|FAILED|error:|Could not|not found" ../gradle.log | head -40
+            tail -40 ../gradle.log
+            exit 1
+          }
+          find "$GITHUB_WORKSPACE" -name "*.apk"
 
       - name: Collect
         run: |
-          mkdir -p out && find xash -name "*.apk" -exec cp -v {} out/ \;
+          mkdir -p out
+          find "$GITHUB_WORKSPACE" -name "*.apk" -not -path "$GITHUB_WORKSPACE/out/*" -exec cp -v {} out/ \;
           ls -la out
           test -n "$(ls out/*.apk 2>/dev/null)"
 
