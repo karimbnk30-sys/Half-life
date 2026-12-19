@@ -1,0 +1,161 @@
+name: Build Half-Life Op4 Android APK with bots
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1) Mod sources
+      - name: Unpack mod
+        run: |
+          set -euo pipefail
+          [ -f Op4Bots_Mod.zip ] || { echo "Upload Op4Bots_Mod.zip to repo root"; exit 1; }
+          mkdir -p _mod && unzip -q -o Op4Bots_Mod.zip -d _mod
+          P=$(find _mod -name patch_sdk.py | head -n1)
+          echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
+
+      # 2) Game files: join the 8 parts and extract
+      - name: Assemble game files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=(hlop4classic10.zip.part*)
+          if (( ${#parts[@]} > 0 )); then
+            ls hlop4classic10.zip.part* | sort | xargs cat > game.zip
+          elif [ -f hlop4classic10.zip ]; then cp hlop4classic10.zip game.zip
+          else echo "Upload the game parts (hlop4classic10.zip.part000 ...)"; exit 1; fi
+          unzip -q game.zip -d game
+          GD=$(find game -maxdepth 3 -type d -name op4classic | head -n1)
+          [ -n "$GD" ] || { echo "op4classic folder not found in zip"; exit 1; }
+          echo "GD=$GD" >> "$GITHUB_ENV"
+          du -sh "$GD"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 3) Game library with the bots
+      - name: Get hlsdk-portable (opfor)
+        run: git clone --depth 1 --recurse-submodules -b opfor https://github.com/FWGS/hlsdk-portable.git sdk
+
+      - name: Patch SDK
+        run: |
+          python3 - "$MOD_DIR/src/bots_manager.inc" <<'PY'
+          import re, sys, shutil, pathlib
+          inc = pathlib.Path(sys.argv[1]); dlls = pathlib.Path("sdk/dlls")
+          shutil.copy(inc, dlls / "bots_manager.inc")
+          PROTO = "\nvoid BotsInit( void );\nvoid BotsThink( void );\nbool BotsClientCommand( edict_t *pEntity );\n"
+          def rd(f): return f.read_text(encoding="utf-8", errors="replace")
+          def find(rx):
+              for f in sorted(dlls.glob("*.cpp")):
+                  if re.search(rx, rd(f)): return f
+              sys.exit("not found: " + rx)
+          texts = {}
+          def add(f, rx, inj):
+              s = texts.get(f) or rd(f)
+              s, n = re.subn(rx, lambda m: m.group(1) + inj, s, count=1)
+              if n != 1: sys.exit("hook missing: " + rx)
+              texts[f] = s
+          def proto(s):
+              m = re.search(r'^[ \t]*#include\s+"extdll.h"[^\n]*\n', s, re.M) or re.search(r'^[ \t]*#include[^\n]*\n', s, re.M)
+              return s[:m.end()] + PROTO + s[m.end():]
+          cc = find(r'void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{')
+          sf = find(r'void\s+StartFrame\s*\(\s*void\s*\)\s*\{')
+          gi = find(r'void\s+GameDLLInit\s*\(\s*void\s*\)\s*\{')
+          add(cc, r'(void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{)', "\n\tif ( BotsClientCommand( pEntity ) ) return;\n")
+          add(sf, r'(void\s+StartFrame\s*\(\s*void\s*\)\s*\{)', "\n\tBotsThink();\n")
+          add(gi, r'(void\s+GameDLLInit\s*\(\s*void\s*\)\s*\{)', "\n\tBotsInit();\n")
+          for f in set([cc, sf, gi]): texts[f] = proto(texts[f])
+          texts[cc] += '\n#include "bots_manager.inc"\n'
+          for f, s in texts.items(): f.write_text(s, encoding="utf-8"); print("patched", f.name)
+          PY
+
+      - name: Build game libs (arm64)
+        run: |
+          cmake -S sdk -B build-android -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21
+          cmake --build build-android -j"$(nproc)" 2>&1 | tee build.log || { grep -n "error:" build.log | head -30; exit 1; }
+          mkdir -p libs && find build-android -name "*.so" -exec cp -v {} libs/ \;
+          ls -la libs
+
+      # 4) Engine (touch buttons included) + libs + game files inside the APK
+      - name: Get Xash3D FWGS
+        run: git clone --depth 1 --recurse-submodules https://github.com/FWGS/xash3d-fwgs.git xash
+
+      - name: Embed libs and game into the APK project
+        run: |
+          set -euo pipefail
+          G=$(find xash -name gradlew | head -n1)
+          [ -n "$G" ] || { echo "gradlew not found"; find xash -maxdepth 2 -type d; exit 1; }
+          AD=$(dirname "$G"); echo "AD=$AD" >> "$GITHUB_ENV"
+          M=$(find "$AD" -name AndroidManifest.xml -path "*src/main*" | head -n1)
+          [ -n "$M" ] || { echo "manifest not found"; exit 1; }
+          MAIN=$(dirname "$M")
+          # bots libs
+          mkdir -p "$MAIN/jniLibs/arm64-v8a"; cp -v libs/*.so "$MAIN/jniLibs/arm64-v8a/"
+          # game files -> assets (drop x86 libs that cannot run on the phone)
+          rm -f "$GD"/dlls/opfor.dll "$GD"/dlls/opfor.dylib "$GD"/dlls/opfor.so "$GD"/cl_dlls/client.*
+          cp "$MOD_DIR/bots.cfg" "$GD/" || true
+          find "$GD" -type d -empty -delete
+          mkdir -p "$MAIN/assets"; cp -r "$GD" "$MAIN/assets/op4classic"
+          # first-run copy of the game from the APK to the xash folder
+          ACT=$(grep -rl "extends Activity\|extends AppCompatActivity\|XashActivity" --include=*.java "$AD" | head -n1)
+          echo "Activity file: $ACT"; grep -n "valve\|onCreate\|basedir\|getExternalStorage" "$ACT" || true
+          PKG=$(grep -m1 '^package' "$ACT" | sed 's/package \(.*\);/\1/')
+          DIR=$(dirname "$ACT")
+          cat > "$DIR/GameCopy.java" <<EOT
+          package $PKG;
+          import android.app.Activity;
+          import android.content.res.AssetManager;
+          import android.os.Environment;
+          import java.io.*;
+          public class GameCopy {
+            static void copy(AssetManager am, String path, File dst) throws IOException {
+              String[] l = am.list(path);
+              if (l != null && l.length > 0) { dst.mkdirs(); for (String s : l) copy(am, path + "/" + s, new File(dst, s)); }
+              else {
+                dst.getParentFile().mkdirs();
+                try (InputStream in = am.open(path); OutputStream out = new FileOutputStream(dst)) {
+                  byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                }
+              }
+            }
+            public static void run(Activity a) {
+              try {
+                File base = new File(Environment.getExternalStorageDirectory(), "xash");
+                File mark = new File(base, "op4classic/.bots_installed_v1");
+                if (mark.exists()) return;
+                copy(a.getAssets(), "op4classic", new File(base, "op4classic"));
+                mark.createNewFile();
+              } catch (Throwable t) { android.util.Log.e("GameCopy", "copy failed", t); }
+            }
+          }
+          EOT
+          sed -i 's/^          //' "$DIR/GameCopy.java"
+          sed -i '0,/super.onCreate(savedInstanceState);/s//super.onCreate(savedInstanceState); GameCopy.run(this);/' "$ACT"
+          grep -rl '"valve"' --include=*.java "$AD" | xargs -r sed -i 's/"valve"/"op4classic"/g'
+          grep -n "GameCopy\|op4classic" "$ACT" || true
+
+      - name: Build APK
+        working-directory: ${{ env.AD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee ../gradle.log || { grep -n -i -E "error|failed|not found" ../gradle.log | head -40; exit 1; }
+          find . -name "*.apk"
+
+      - name: Collect
+        run: |
+          mkdir -p out && find xash -name "*.apk" -exec cp -v {} out/ \;
+          ls -la out
+          test -n "$(ls out/*.apk 2>/dev/null)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HalfLife-Op4-Bots-APK
+          path: out
