@@ -1,4 +1,4 @@
-name: Build Op4 Bots APK (Xash3D FWGS + bots)
+name: Build Half-Life Op4 Android APK with bots
 
 on:
   workflow_dispatch:
@@ -9,24 +9,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Assemble mod sources
+      # 1) Mod sources
+      - name: Unpack mod
+        run: |
+          set -euo pipefail
+          [ -f Op4Bots_Mod.zip ] || { echo "Upload Op4Bots_Mod.zip to repo root"; exit 1; }
+          mkdir -p _mod && unzip -q -o Op4Bots_Mod.zip -d _mod
+          P=$(find _mod -name patch_sdk.py | head -n1)
+          echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
+
+      # 2) Game files: join the 8 parts and extract
+      - name: Assemble game files
         run: |
           set -euo pipefail
           shopt -s nullglob
-          if [ -f src/patch_sdk.py ]; then echo "MOD_DIR=." >> "$GITHUB_ENV"; exit 0; fi
-          mkdir -p _src
-          zips=(Op4Bots_Mod.zip)
-          [ -f Op4Bots_Mod.zip ] || { echo "Upload Op4Bots_Mod.zip to repo root"; exit 1; }
-          unzip -q -o Op4Bots_Mod.zip -d _src
-          P=$(find _src -name patch_sdk.py | head -n1)
-          echo "MOD_DIR=$(dirname "$(dirname "$P")")" >> "$GITHUB_ENV"
+          parts=(hlop4classic10.zip.part*)
+          if (( ${#parts[@]} > 0 )); then
+            ls hlop4classic10.zip.part* | sort | xargs cat > game.zip
+          elif [ -f hlop4classic10.zip ]; then cp hlop4classic10.zip game.zip
+          else echo "Upload the game parts (hlop4classic10.zip.part000 ...)"; exit 1; fi
+          unzip -q game.zip -d game
+          GD=$(find game -maxdepth 3 -type d -name op4classic | head -n1)
+          [ -n "$GD" ] || { echo "op4classic folder not found in zip"; exit 1; }
+          echo "GD=$GD" >> "$GITHUB_ENV"
+          du -sh "$GD"
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 1) Game library with bots
+      # 3) Game library with the bots
       - name: Get hlsdk-portable (opfor)
         run: git clone --depth 1 --recurse-submodules -b opfor https://github.com/FWGS/hlsdk-portable.git sdk
 
@@ -62,7 +75,7 @@ jobs:
           for f, s in texts.items(): f.write_text(s, encoding="utf-8"); print("patched", f.name)
           PY
 
-      - name: Build opfor libs (arm64)
+      - name: Build game libs (arm64)
         run: |
           cmake -S sdk -B build-android -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -71,19 +84,63 @@ jobs:
           mkdir -p libs && find build-android -name "*.so" -exec cp -v {} libs/ \;
           ls -la libs
 
-      # 2) Engine APK (touch buttons included) with the libs bundled
+      # 4) Engine (touch buttons included) + libs + game files inside the APK
       - name: Get Xash3D FWGS
         run: git clone --depth 1 --recurse-submodules https://github.com/FWGS/xash3d-fwgs.git xash
 
-      - name: Bundle libs into the APK project
+      - name: Embed libs and game into the APK project
         run: |
+          set -euo pipefail
           G=$(find xash -name gradlew | head -n1)
           [ -n "$G" ] || { echo "gradlew not found"; find xash -maxdepth 2 -type d; exit 1; }
           AD=$(dirname "$G"); echo "AD=$AD" >> "$GITHUB_ENV"
-          J=$(find "$AD" -type d -name jniLibs | head -n1)
-          [ -n "$J" ] || J="$AD/app/src/main/jniLibs"
-          mkdir -p "$J/arm64-v8a"; cp -v libs/*.so "$J/arm64-v8a/"
-          echo "JNI=$J" >> "$GITHUB_ENV"
+          M=$(find "$AD" -name AndroidManifest.xml -path "*src/main*" | head -n1)
+          [ -n "$M" ] || { echo "manifest not found"; exit 1; }
+          MAIN=$(dirname "$M")
+          # bots libs
+          mkdir -p "$MAIN/jniLibs/arm64-v8a"; cp -v libs/*.so "$MAIN/jniLibs/arm64-v8a/"
+          # game files -> assets (drop x86 libs that cannot run on the phone)
+          rm -f "$GD"/dlls/opfor.dll "$GD"/dlls/opfor.dylib "$GD"/dlls/opfor.so "$GD"/cl_dlls/client.*
+          cp "$MOD_DIR/bots.cfg" "$GD/" || true
+          find "$GD" -type d -empty -delete
+          mkdir -p "$MAIN/assets"; cp -r "$GD" "$MAIN/assets/op4classic"
+          # first-run copy of the game from the APK to the xash folder
+          ACT=$(grep -rl "extends Activity\|extends AppCompatActivity\|XashActivity" --include=*.java "$AD" | head -n1)
+          echo "Activity file: $ACT"; grep -n "valve\|onCreate\|basedir\|getExternalStorage" "$ACT" || true
+          PKG=$(grep -m1 '^package' "$ACT" | sed 's/package \(.*\);/\1/')
+          DIR=$(dirname "$ACT")
+          cat > "$DIR/GameCopy.java" <<EOT
+          package $PKG;
+          import android.app.Activity;
+          import android.content.res.AssetManager;
+          import android.os.Environment;
+          import java.io.*;
+          public class GameCopy {
+            static void copy(AssetManager am, String path, File dst) throws IOException {
+              String[] l = am.list(path);
+              if (l != null && l.length > 0) { dst.mkdirs(); for (String s : l) copy(am, path + "/" + s, new File(dst, s)); }
+              else {
+                dst.getParentFile().mkdirs();
+                try (InputStream in = am.open(path); OutputStream out = new FileOutputStream(dst)) {
+                  byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                }
+              }
+            }
+            public static void run(Activity a) {
+              try {
+                File base = new File(Environment.getExternalStorageDirectory(), "xash");
+                File mark = new File(base, "op4classic/.bots_installed_v1");
+                if (mark.exists()) return;
+                copy(a.getAssets(), "op4classic", new File(base, "op4classic"));
+                mark.createNewFile();
+              } catch (Throwable t) { android.util.Log.e("GameCopy", "copy failed", t); }
+            }
+          }
+          EOT
+          sed -i 's/^          //' "$DIR/GameCopy.java"
+          sed -i '0,/super.onCreate(savedInstanceState);/s//super.onCreate(savedInstanceState); GameCopy.run(this);/' "$ACT"
+          grep -rl '"valve"' --include=*.java "$AD" | xargs -r sed -i 's/"valve"/"op4classic"/g'
+          grep -n "GameCopy\|op4classic" "$ACT" || true
 
       - name: Build APK
         working-directory: ${{ env.AD }}
@@ -95,11 +152,10 @@ jobs:
       - name: Collect
         run: |
           mkdir -p out && find xash -name "*.apk" -exec cp -v {} out/ \;
-          cp libs/*.so out/ || true
-          cp "$MOD_DIR/bots.cfg" out/ || true
+          ls -la out
           test -n "$(ls out/*.apk 2>/dev/null)"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Op4Bots-APK
+          name: HalfLife-Op4-Bots-APK
           path: out
