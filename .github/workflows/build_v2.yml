@@ -1,0 +1,36 @@
+name: Build Half-Life Op4 Android APK with bots
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Unpack mod
+        run: unzip -q -o Op4Bots_Mod.zip -d _mod
+
+      - name: 1 Assemble game files
+        run: bash _mod/Op4Bots/ci/1_assemble_game.sh
+
+      - name: 2 Build bots library
+        run: bash _mod/Op4Bots/ci/2_build_libs.sh
+
+      - name: 3 Embed game into engine project
+        run: bash _mod/Op4Bots/ci/3_embed.sh
+
+      - name: 4 Build APK
+        run: bash _mod/Op4Bots/ci/4_build_apk.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: HalfLife-Op4-Bots-APK
+          path: out
