@@ -27,7 +27,6 @@ jobs:
           rm -f full.zip
           V="$PWD/_full/Op4Bots/valve"
           [ -f "$V/gfx.wad" ] || { echo "ERROR: valve/gfx.wad missing"; exit 1; }
-          # Windows binaries are useless on Android
           rm -f "$V/dlls/hl.dll" "$V/cl_dlls/client.dll"
           echo "VALVE_REAL=$V" >> "$GITHUB_ENV"
           du -sh "$V"
@@ -47,6 +46,151 @@ jobs:
           open(p, "w").write(s.replace(old, new))
           PY
 
+      - name: Replace GameCopy (overwrite old stub valve on the phone + save a crash log)
+        run: |
+          cat > _mod/Op4Bots/ci/GameCopy.java.tpl <<'JAVA'
+          package __PKG__;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.res.AssetManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.Settings;
+          import android.util.Log;
+          import android.widget.Toast;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class GameCopy {
+              private static boolean running = false;
+
+              static void copy(AssetManager am, String path, File dst) throws IOException {
+                  String[] l = am.list(path);
+                  if (l != null && l.length > 0) {
+                      dst.mkdirs();
+                      for (String s : l) copy(am, path + "/" + s, new File(dst, s));
+                  } else {
+                      File parent = dst.getParentFile();
+                      if (parent != null) parent.mkdirs();
+                      try (InputStream in = am.open(path); OutputStream out = new FileOutputStream(dst)) {
+                          byte[] b = new byte[1 << 16];
+                          int n;
+                          while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                      }
+                  }
+              }
+
+              private static void toast(final Activity a, final String msg) {
+                  a.runOnUiThread(new Runnable() {
+                      public void run() { Toast.makeText(a, msg, Toast.LENGTH_LONG).show(); }
+                  });
+              }
+
+              // Saves this app's recent log (includes the previous crash).
+              // Written to Android/data/<pkg>/files/last_log.txt (no permission needed) and to xash/last_log.txt when allowed.
+              private static void dumpLog(final Activity a, final File primary, final boolean allowed) {
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              Process p = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-t", "5000" });
+                              ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                              try (InputStream in = p.getInputStream()) {
+                                  byte[] b = new byte[1 << 14];
+                                  int n;
+                                  while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                              }
+                              byte[] data = bo.toByteArray();
+                              File ext = a.getExternalFilesDir(null);
+                              if (ext != null) {
+                                  ext.mkdirs();
+                                  try (OutputStream o = new FileOutputStream(new File(ext, "last_log.txt"))) { o.write(data); }
+                              }
+                              if (allowed) {
+                                  primary.mkdirs();
+                                  try (OutputStream o = new FileOutputStream(new File(primary, "last_log.txt"))) { o.write(data); }
+                              }
+                              String txt = new String(data);
+                              if (txt.contains("FATAL EXCEPTION") || txt.contains("Fatal signal")) {
+                                  toast(a, "Previous crash detected. Log saved: " + (allowed ? "xash/last_log.txt" : "Android/data/" + a.getPackageName() + "/files/last_log.txt"));
+                              }
+                          } catch (Throwable t) {
+                              Log.e("GameCopy", "log dump failed", t);
+                          }
+                      }
+                  }).start();
+              }
+
+              public static synchronized void run(final Activity a) {
+                  if (running) return;
+                  final File primary = new File(Environment.getExternalStorageDirectory(), "xash");
+                  final File mark = new File(primary, "op4classic/.bots_installed_v1");
+                  final File vmark = new File(primary, "valve/.real_valve_v1");
+                  final boolean needGame = !mark.exists();
+                  final boolean needValve = !vmark.exists();
+
+                  boolean allowed = true;
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      allowed = Environment.isExternalStorageManager();
+                  } else if (Build.VERSION.SDK_INT >= 23) {
+                      allowed = a.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+                  }
+                  dumpLog(a, primary, allowed);
+                  if (!needGame && !needValve) return;
+
+                  if (!allowed) {
+                      if (Build.VERSION.SDK_INT >= 30) {
+                          toast(a, "Please allow 'All files access' for this app, then close and reopen it.");
+                          try {
+                              a.startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                      Uri.parse("package:" + a.getPackageName())));
+                          } catch (Throwable t) {
+                              try {
+                                  a.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                              } catch (Throwable t2) {
+                                  Log.e("GameCopy", "cannot open settings", t2);
+                              }
+                          }
+                      } else {
+                          a.requestPermissions(new String[] { Manifest.permission.WRITE_EXTERNAL_STORAGE }, 7);
+                          toast(a, "Allow storage access, then close and reopen the app.");
+                      }
+                      return;
+                  }
+
+                  running = true;
+                  toast(a, "Copying game files (about 600 MB)... wait for the 'Files ready' message before starting the game.");
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              if (needGame) {
+                                  copy(a.getAssets(), "op4classic", new File(primary, "op4classic"));
+                                  mark.createNewFile();
+                              }
+                              if (needValve) {
+                                  // overwrites any old placeholder files with the real valve folder
+                                  copy(a.getAssets(), "valve_stub", new File(primary, "valve"));
+                                  vmark.createNewFile();
+                              }
+                              toast(a, "Files ready. Close the app completely and reopen it.");
+                          } catch (Throwable t) {
+                              Log.e("GameCopy", "copy failed", t);
+                              toast(a, "Copy failed: " + t);
+                          }
+                          running = false;
+                      }
+                  }).start();
+              }
+          }
+          JAVA
+
       - name: 1 Assemble game files
         run: bash _mod/Op4Bots/ci/1_assemble_game.sh
 
@@ -55,6 +199,64 @@ jobs:
 
       - name: 3 Embed game into engine project
         run: bash _mod/Op4Bots/ci/3_embed.sh
+
+      - name: 3b Check SDL Java matches the prebuilt libSDL2 (auto-fix on mismatch)
+        continue-on-error: true
+        run: |
+          cat > sdlcheck.py <<'PY'
+          import re, subprocess, pathlib, shutil, tarfile, urllib.request, os, glob
+          lib = "_mod/Op4Bots/prebuilt/arm64-v8a/libSDL2.so"
+          out = subprocess.run(["readelf", "-Ws", "--dyn-syms", lib], capture_output=True, text=True).stdout
+          exported = set(re.findall(r"Java_org_libsdl_app_(\w+)", out))
+          print("native methods exported by prebuilt libSDL2.so:", len(exported))
+          def natives(d):
+              res = set()
+              for f in pathlib.Path(d).glob("*.java"):
+                  txt = f.read_text(errors="replace")
+                  for m in re.finditer(r"\bnative\s+[\w<>\[\]\.]+\s+(\w+)\s*\(", txt):
+                      res.add(f.stem + "_" + m.group(1))
+              return res
+          dirs = sorted(set(str(p) for p in pathlib.Path("xash").rglob("app") if str(p).endswith("org/libsdl/app")))
+          print("SDL java dirs in project:", dirs)
+          bad = []
+          for d in dirs:
+              miss = natives(d) - exported
+              print(d, "->", "OK" if not miss else "MISMATCH, missing in lib: " + ", ".join(sorted(miss)))
+              if miss:
+                  bad.append(d)
+          if not dirs:
+              print("WARNING: no SDL java dir found")
+          if bad:
+              print("Trying to replace SDL java with 2.28.3 (matches the prebuilt lib)")
+              urllib.request.urlretrieve("https://github.com/libsdl-org/SDL/archive/refs/tags/release-2.28.3.tar.gz", "sdl228.tgz")
+              shutil.rmtree("sdl228", ignore_errors=True)
+              os.makedirs("sdl228")
+              with tarfile.open("sdl228.tgz") as t:
+                  t.extractall("sdl228")
+              src = glob.glob("sdl228/*/android-project/app/src/main/java/org/libsdl/app")[0]
+              m = natives(src) - exported
+              print("SDL 2.28.3 java vs lib:", "OK" if not m else "still missing: " + ", ".join(sorted(m)))
+              if not m:
+                  for d in bad:
+                      for f in glob.glob(src + "/*.java"):
+                          shutil.copy(f, d)
+                      print("replaced SDL java in", d)
+          PY
+          python3 sdlcheck.py
+
+      - name: 3c Diagnostics (send me a screenshot of this step)
+        if: always()
+        continue-on-error: true
+        run: |
+          AD="$(cat .ad_path 2>/dev/null || true)"
+          echo "xash commit: $(git -C xash log -1 --format='%h %cd' 2>/dev/null)"
+          echo "--- GameCopy hook:"
+          grep -rn "GameCopy" $(find "$AD" -name MainActivity.kt) 2>/dev/null || echo "NOT HOOKED"
+          echo "--- real valve embedded?"
+          M="$(find "$AD" -name AndroidManifest.xml | grep 'src/main' | head -n1)"; MAIN="$(dirname "$M")"
+          ls "$MAIN/assets/valve_stub" | head -5; du -sh "$MAIN/assets/valve_stub" "$MAIN/assets/op4classic"
+          echo "--- native libs:"; ls -l "$MAIN/jniLibs/arm64-v8a"
+          echo "--- activities in manifest:"; grep -n "activity\|android:name" "$M" | head -20
 
       - name: 4 Build APK
         run: bash _mod/Op4Bots/ci/4_build_apk.sh
