@@ -1,0 +1,66 @@
+name: Build Half-Life Op4 Android APK with bots
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Unpack mod
+        run: unzip -q -o Op4Bots_Mod.zip -d _mod
+
+      - name: 0 Assemble real valve folder
+        run: |
+          set -euo pipefail
+          ls Op4Bots_Full.zip.part* > /dev/null || { echo "ERROR: Op4Bots_Full.zip.part* not found in repo root"; exit 1; }
+          cat Op4Bots_Full.zip.part* > full.zip
+          mkdir -p _full
+          unzip -q full.zip 'Op4Bots/valve/*' -d _full
+          rm -f full.zip
+          V="$PWD/_full/Op4Bots/valve"
+          [ -f "$V/gfx.wad" ] || { echo "ERROR: valve/gfx.wad missing"; exit 1; }
+          # Windows binaries are useless on Android
+          rm -f "$V/dlls/hl.dll" "$V/cl_dlls/client.dll"
+          echo "VALVE_REAL=$V" >> "$GITHUB_ENV"
+          du -sh "$V"
+
+      - name: Patch embed script to use real valve instead of the stub
+        run: |
+          python3 - <<'PY'
+          p = "_mod/Op4Bots/ci/3_embed.sh"
+          s = open(p).read()
+          old = 'cp -r "$HERE/../prebuilt/valve_stub" "$MAIN/assets/valve_stub"'
+          new = ('if [ -n "${VALVE_REAL:-}" ] && [ -f "$VALVE_REAL/gfx.wad" ]; then\n'
+                 '  echo "Embedding REAL valve folder"; cp -r "$VALVE_REAL" "$MAIN/assets/valve_stub"\n'
+                 'else\n'
+                 '  echo "WARNING: using valve stub"; cp -r "$HERE/../prebuilt/valve_stub" "$MAIN/assets/valve_stub"\n'
+                 'fi')
+          assert old in s, "pattern not found in 3_embed.sh"
+          open(p, "w").write(s.replace(old, new))
+          PY
+
+      - name: 1 Assemble game files
+        run: bash _mod/Op4Bots/ci/1_assemble_game.sh
+
+      - name: 2 Build bots library
+        run: bash _mod/Op4Bots/ci/2_build_libs.sh
+
+      - name: 3 Embed game into engine project
+        run: bash _mod/Op4Bots/ci/3_embed.sh
+
+      - name: 4 Build APK
+        run: bash _mod/Op4Bots/ci/4_build_apk.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: HalfLife-Op4-Bots-APK
+          path: out
